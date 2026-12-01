@@ -1,0 +1,94 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --ts-bg-primary: #070B14;
+  --ts-bg-secondary: #101827;
+  --ts-accent-primary: #00D9FF;
+  --ts-accent-secondary: #14B8A6;
+  --ts-text-primary: #F8FAFC;
+  --ts-text-secondary: #CBD5E1;
+  --ts-risk-critical: #F87171;
+  --ts-risk-high: #FBBF24;
+  --ts-risk-low: #4ADE80;
+}
+
+html, body {
+  background-color: #070B14;
+  color: #F8FAFC;
+  font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  text-wrap: balance;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Visible keyboard focus indicator */
+:focus-visible {
+  outline: 2px solid #00D9FF;
+  outline-offset: 2px;
+}
+
+/* Skip to content link */
+.skip-to-content {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 9999;
+  padding: 0.75rem 1.25rem;
+  background-color: #00D9FF;
+  color: #070B14;
+  font-weight: 700;
+  border-radius: 0 0 0.5rem 0;
+}
+
+.skip-to-content:focus {
+  left: 0.5rem;
+  top: 0.5rem;
+}
+
+/* Reduced motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Leaflet dark aerospace map styling */
+.leaflet-container {
+  background: #070B14;
+  font-family: "DM Sans", system-ui, sans-serif;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: #101827;
+  color: #F8FAFC;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+}
+
+.leaflet-control-zoom a {
+  background-color: #101827 !important;
+  color: #F8FAFC !important;
+  border-color: rgba(148, 163, 184, 0.25) !important;
+}
+
+.leaflet-control-zoom a:hover {
+  background-color: #1E293B !important;
+  color: #00D9FF !important;
+}

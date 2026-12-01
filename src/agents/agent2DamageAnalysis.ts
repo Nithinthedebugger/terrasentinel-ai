@@ -1,0 +1,113 @@
+import type {
+  AgentTraceEntry,
+  DamageAssessment,
+  DamageSeverity,
+  DataProvenance,
+  RawDetection,
+  ScenarioDataset,
+} from '../types/domain';
+
+export interface Agent2Input {
+  detections: RawDetection[];
+  scenario: ScenarioDataset;
+  provenance: DataProvenance;
+  signal?: AbortSignal;
+}
+
+export interface Agent2Output {
+  assessments: DamageAssessment[];
+  trace: AgentTraceEntry;
+}
+
+function classifyDamage(det: RawDetection, scenario: ScenarioDataset): DamageAssessment {
+  const hint = det.pre_damage_hint;
+  let severity: DamageSeverity = hint ?? 'Unknown';
+
+  if (!hint) {
+    if (det.object_class === 'road_blockage') {
+      severity = 'Major';
+    } else if (det.object_class === 'building') {
+      severity = det.sensor_modality === 'SAR' ? 'Major' : 'Unknown';
+    } else {
+      severity = 'Unknown';
+    }
+  }
+
+  const modalityNote =
+    det.sensor_modality === 'SAR'
+      ? 'SAR backscatter/coherence anomaly'
+      : det.sensor_modality === 'Hyperspectral'
+      ? 'Hyperspectral moisture/mineral index shift'
+      : det.sensor_modality === 'UAV'
+      ? 'Low-altitude UAV oblique/nadir visual comparison'
+      : 'Optical pre/post orthophoto comparison';
+
+  const observableChanges =
+    severity === 'Destroyed'
+      ? `${modalityNote}: severe structural collapse or complete corridor obstruction relative to pre-event baseline (${scenario.preDisasterNote.slice(0, 90)}...).`
+      : severity === 'Major'
+      ? `${modalityNote}: significant inundation, structural disruption, or debris encroachment observed compared to baseline.`
+      : severity === 'Minor'
+      ? `${modalityNote}: localized surface impact or stranded asset near hazard margin; primary envelope appears standing.`
+      : severity === 'Intact'
+      ? `${modalityNote}: no visible structural deformation observed in current pass.`
+      : `${modalityNote}: insufficient visual contrast or pre-disaster reference to establish damage grade.`;
+
+  const uncertaintyNotes = [
+    ...det.uncertainty_indicators,
+    'Remote visual classification is not a certified structural engineering inspection.',
+  ].join(' ');
+
+  return {
+    detection_id: det.detection_id,
+    damage_severity: severity,
+    observable_changes: observableChanges,
+    evidence_summary: `${det.visual_evidence} (${det.sensor_modality}, ${det.timestamp})`,
+    uncertainty_notes: uncertaintyNotes,
+    requires_human_review: severity !== 'Intact' || det.confidence === null || det.confidence < 0.85,
+  };
+}
+
+export async function runAgent2DamageAnalysis(input: Agent2Input): Promise<Agent2Output> {
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  if (input.signal?.aborted) {
+    throw new DOMException('Agent 2 execution cancelled.', 'AbortError');
+  }
+  if (!Array.isArray(input.detections) || input.detections.length === 0) {
+    throw new Error('Agent 2 requires at least one validated detection from Agent 1.');
+  }
+
+  const assessments = input.detections.map((det) => classifyDamage(det, input.scenario));
+
+  const counts = assessments.reduce(
+    (acc, a) => {
+      acc[a.damage_severity] = (acc[a.damage_severity] || 0) + 1;
+      return acc;
+    },
+    {} as Record<DamageSeverity, number>
+  );
+
+  const duration = Math.max(
+    1,
+    Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - start)
+  );
+
+  return {
+    assessments,
+    trace: {
+      agent_id: 'agent-2',
+      agent_name: 'Agent 2 · Damage Analysis',
+      status: 'completed',
+      progress_percent: 100,
+      duration_ms: duration,
+      input_summary: `Consumed ${input.detections.length} validated detections from Agent 1 plus pre/post baseline metadata.`,
+      output_summary: `Graded ${assessments.length} assets: ${counts.Destroyed || 0} Destroyed, ${counts.Major || 0} Major, ${counts.Minor || 0} Minor, ${counts.Intact || 0} Intact, ${counts.Unknown || 0} Unknown.`,
+      evidence_references: assessments.map((a) => `${a.detection_id}:${a.damage_severity}`),
+      decision_rationale:
+        'Cross-referenced sensor-specific pre/post cues; flagged all uncertain or non-intact structures for human engineering review.',
+      data_provenance: input.provenance,
+      error_message: null,
+    },
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "TerraSentinel AI",
+  "description": "Agentic Earth Observation & Emergency Response Intelligence System. Observe. Understand. Protect.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
