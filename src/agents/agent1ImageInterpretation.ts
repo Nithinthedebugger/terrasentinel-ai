@@ -1,3 +1,4 @@
+import { SERVER_SECURITY_CONFIG } from '../config/constants';
 import type {
   AgentTraceEntry,
   DataProvenance,
@@ -28,6 +29,40 @@ export interface Agent1Output {
   trace: AgentTraceEntry;
 }
 
+function createCombinedSignal(
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason ?? new DOMException('Agent 1 execution cancelled.', 'AbortError'));
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Vision API request timed out after ${timeoutMs} ms.`));
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 export async function runAgent1ImageInterpretation(
   input: Agent1Input
 ): Promise<Agent1Output> {
@@ -48,21 +83,40 @@ export async function runAgent1ImageInterpretation(
     const height = input.uploadedImageDimensions?.height ?? input.scenario.imageHeight;
     const modality = input.selectedModality ?? 'Optical';
 
-    const res = await fetch('/api/analyze/vision', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: input.signal,
-      body: JSON.stringify({
-        imageBase64: input.uploadedImageBase64,
-        mimeType: input.uploadedImageMimeType,
-        imageWidth: width,
-        imageHeight: height,
-        sensorModality: modality,
-        scenarioName: input.scenario.name,
-        timestamp: new Date().toISOString(),
-        userConsent: true,
-      }),
-    });
+    const combined = createCombinedSignal(input.signal, SERVER_SECURITY_CONFIG.CLIENT_FETCH_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch('/api/analyze/vision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: combined.signal,
+        body: JSON.stringify({
+          imageBase64: input.uploadedImageBase64,
+          mimeType: input.uploadedImageMimeType,
+          imageWidth: width,
+          imageHeight: height,
+          sensorModality: modality,
+          scenarioName: input.scenario.name,
+          timestamp: new Date().toISOString(),
+          userConsent: true,
+        }),
+      });
+    } catch (err) {
+      if (combined.didTimeout()) {
+        throw new Error(
+          `Server-side Gemini analysis timed out after ${SERVER_SECURITY_CONFIG.CLIENT_FETCH_TIMEOUT_MS / 1000}s.`,
+          { cause: err }
+        );
+      }
+      if (input.signal?.aborted) {
+        throw new DOMException('Agent 1 execution cancelled.', 'AbortError');
+      }
+      throw err instanceof Error
+        ? err
+        : new Error('Failed to reach server-side Gemini vision proxy.', { cause: err });
+    } finally {
+      combined.cleanup();
+    }
 
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -110,6 +164,11 @@ export async function runAgent1ImageInterpretation(
         status: 'completed',
         progress_percent: 100,
         duration_ms: duration,
+        input_references: [
+          `image:${input.uploadedImageMimeType}:${width}x${height}`,
+          `modality:${modality}`,
+          `scenario:${input.scenario.id}`,
+        ],
         input_summary: `Uploaded ${modality} image (${width}×${height} px) analyzed via server-side Gemini multimodal route.`,
         output_summary: `Validated ${detections.length} structured detections within image boundaries.`,
         evidence_references: detections.map((d) => d.detection_id),
@@ -130,12 +189,10 @@ export async function runAgent1ImageInterpretation(
 
   // Deterministic Local / Demonstration / Uploaded Telemetry Path
   const sourceDetections =
-    input.uploadedDetections && input.uploadedDetections.length > 0
-      ? input.uploadedDetections
-      : input.scenario.rawDetections;
+    input.uploadedDetections ?? input.scenario.rawDetections;
 
   const provenance: DataProvenance =
-    input.uploadedDetections && input.uploadedDetections.length > 0
+    input.uploadedDetections
       ? 'User Uploaded Telemetry'
       : 'Synthetic Demonstration Fixture';
 
@@ -177,6 +234,10 @@ export async function runAgent1ImageInterpretation(
       status: 'completed',
       progress_percent: 100,
       duration_ms: duration,
+      input_references: [
+        `scenario:${input.scenario.id}`,
+        provenance === 'User Uploaded Telemetry' ? 'source:uploaded-telemetry' : 'source:scenario-fixture',
+      ],
       input_summary: `${input.scenario.name} (${modalitiesSeen.join(', ') || 'Optical'} feeds, ${input.scenario.imageWidth}×${input.scenario.imageHeight} px).`,
       output_summary: `Validated ${validatedDetections.length} object detections across ${modalitiesSeen.length} sensor modalities.`,
       evidence_references: validatedDetections.map((d) => d.detection_id),

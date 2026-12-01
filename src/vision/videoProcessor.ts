@@ -1,3 +1,5 @@
+import { VIDEO_SAMPLING_DEFAULTS } from '../config/constants';
+
 export interface SampledVideoFrame {
   frameIndex: number;
   timestampSec: number;
@@ -7,18 +9,25 @@ export interface SampledVideoFrame {
   height: number;
 }
 
+export interface VideoSamplingResult {
+  frames: SampledVideoFrame[];
+  processingDurationMs: number;
+}
+
 export interface ResizedImageResult {
   dataUrl: string;
   base64: string;
   width: number;
   height: number;
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  processingDurationMs: number;
 }
 
 export async function resizeImageFile(
   file: File,
   maxDimension = 1280
 ): Promise<ResizedImageResult> {
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -50,8 +59,12 @@ export async function resizeImageFile(
 
     const dataUrl = canvas.toDataURL(mimeType, 0.88);
     const base64 = dataUrl.split(',')[1] ?? '';
+    const processingDurationMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - start)
+    );
 
-    return { dataUrl, base64, width, height, mimeType };
+    return { dataUrl, base64, width, height, mimeType, processingDurationMs };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -59,11 +72,30 @@ export async function resizeImageFile(
 
 export async function sampleUavVideoFrames(
   file: File,
-  options: { sampleIntervalSec?: number; maxFrames?: number; maxDimension?: number } = {}
-): Promise<SampledVideoFrame[]> {
-  const intervalSec = Math.max(0.5, options.sampleIntervalSec ?? 1.5);
-  const maxFrames = Math.min(12, Math.max(1, options.maxFrames ?? 5));
-  const maxDim = Math.min(1280, Math.max(320, options.maxDimension ?? 960));
+  options: {
+    sampleIntervalSec?: number;
+    maxFrames?: number;
+    maxDimension?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<VideoSamplingResult> {
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (options.signal?.aborted) {
+    throw new DOMException('UAV video frame extraction cancelled.', 'AbortError');
+  }
+
+  const intervalSec = Math.max(
+    VIDEO_SAMPLING_DEFAULTS.MIN_INTERVAL_SEC,
+    options.sampleIntervalSec ?? VIDEO_SAMPLING_DEFAULTS.DEFAULT_INTERVAL_SEC
+  );
+  const maxFrames = Math.min(
+    VIDEO_SAMPLING_DEFAULTS.MAX_FRAMES_CAP,
+    Math.max(VIDEO_SAMPLING_DEFAULTS.MIN_FRAMES, options.maxFrames ?? VIDEO_SAMPLING_DEFAULTS.DEFAULT_MAX_FRAMES)
+  );
+  const maxDim = Math.min(
+    VIDEO_SAMPLING_DEFAULTS.MAX_DIMENSION_PX,
+    Math.max(VIDEO_SAMPLING_DEFAULTS.MIN_DIMENSION_PX, options.maxDimension ?? VIDEO_SAMPLING_DEFAULTS.DEFAULT_DIMENSION_PX)
+  );
 
   const objectUrl = URL.createObjectURL(file);
   const video = document.createElement('video');
@@ -73,8 +105,16 @@ export async function sampleUavVideoFrames(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Unsupported or corrupted UAV video file.'));
+      const onAbort = () => reject(new DOMException('UAV video frame extraction cancelled.', 'AbortError'));
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      video.onloadedmetadata = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      video.onerror = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Unsupported or corrupted UAV video file.'));
+      };
       video.src = objectUrl;
     });
 
@@ -93,20 +133,31 @@ export async function sampleUavVideoFrames(
 
     const frames: SampledVideoFrame[] = [];
     for (let i = 0; i < maxFrames; i++) {
+      if (options.signal?.aborted) {
+        throw new DOMException('UAV video frame extraction cancelled.', 'AbortError');
+      }
       const targetTime = Math.min(duration - 0.05, i * intervalSec);
       if (targetTime < 0) break;
 
       await new Promise<void>((resolve, reject) => {
         const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
+          video.removeEventListener('error', onErr);
+          options.signal?.removeEventListener('abort', onAbort);
           resolve();
         };
         const onErr = () => {
-          video.removeEventListener('error', onErr);
+          video.removeEventListener('seeked', onSeeked);
+          options.signal?.removeEventListener('abort', onAbort);
           reject(new Error('Video seek failed during frame sampling.'));
+        };
+        const onAbort = () => {
+          video.removeEventListener('seeked', onSeeked);
+          video.removeEventListener('error', onErr);
+          reject(new DOMException('UAV video frame extraction cancelled.', 'AbortError'));
         };
         video.addEventListener('seeked', onSeeked, { once: true });
         video.addEventListener('error', onErr, { once: true });
+        options.signal?.addEventListener('abort', onAbort, { once: true });
         video.currentTime = targetTime;
       });
 
@@ -125,7 +176,11 @@ export async function sampleUavVideoFrames(
       if ((i + 1) * intervalSec >= duration) break;
     }
 
-    return frames;
+    const processingDurationMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - start)
+    );
+    return { frames, processingDurationMs };
   } finally {
     video.src = '';
     URL.revokeObjectURL(objectUrl);

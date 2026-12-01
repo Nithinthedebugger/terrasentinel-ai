@@ -18,7 +18,6 @@ interface CommandCentrePageProps {
   agentTrace: AgentTraceEntry[];
   isRunning: boolean;
   pipelineError: string | null;
-  onRunPipeline: () => void;
   onCancelPipeline: () => void;
   selectedDetectionId: string | null;
   onSelectDetection: (id: string) => void;
@@ -34,7 +33,6 @@ export const CommandCentrePage: React.FC<CommandCentrePageProps> = ({
   agentTrace,
   isRunning,
   pipelineError,
-  onRunPipeline,
   onCancelPipeline,
   selectedDetectionId,
   onSelectDetection,

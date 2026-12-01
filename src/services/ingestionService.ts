@@ -1,6 +1,8 @@
 import type {
   BoundingBox,
   CameraIntrinsics,
+  CameraOrientation,
+  GNSSTelemetry,
   GnssPose,
   ObjectClass,
   RawDetection,
@@ -8,6 +10,7 @@ import type {
 } from '../types/domain';
 import {
   isFiniteNumber,
+  isPlainObject,
   safeParseCsv,
   safeParseJson,
   sanitizePlainText,
@@ -51,12 +54,14 @@ export interface ParsedImageUpload {
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
   width: number;
   height: number;
+  processingDurationMs: number;
 }
 
 export interface ParsedVideoUpload {
   kind: 'video';
   fileName: string;
   frames: SampledVideoFrame[];
+  processingDurationMs: number;
 }
 
 export type IngestionResult =
@@ -71,8 +76,17 @@ const VALID_MODALITIES = new Set<SensorModality>(['Optical', 'SAR', 'Hyperspectr
 
 export async function ingestUploadedFile(
   file: File,
-  options: { videoIntervalSec?: number; maxVideoFrames?: number; maxImageDimension?: number } = {}
+  options: {
+    videoIntervalSec?: number;
+    maxVideoFrames?: number;
+    maxImageDimension?: number;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<IngestionResult> {
+  if (options.signal?.aborted) {
+    throw new DOMException('File ingestion cancelled.', 'AbortError');
+  }
+
   const metaCheck = validateUploadMetadata({
     name: file.name,
     size: file.size,
@@ -104,10 +118,11 @@ export async function ingestUploadedFile(
   }
 
   if (metaCheck.category === 'video') {
-    const frames = await sampleUavVideoFrames(file, {
+    const { frames, processingDurationMs } = await sampleUavVideoFrames(file, {
       sampleIntervalSec: options.videoIntervalSec ?? 1.5,
       maxFrames: options.maxVideoFrames ?? 5,
       maxDimension: options.maxImageDimension ?? 960,
+      signal: options.signal,
     });
     if (frames.length === 0) {
       throw new Error('Could not extract any valid video frames.');
@@ -116,6 +131,7 @@ export async function ingestUploadedFile(
       kind: 'video',
       fileName: sanitizePlainText(file.name, 120),
       frames,
+      processingDurationMs,
     };
   }
 
@@ -136,9 +152,12 @@ export async function ingestUploadedFile(
         intrinsics = null;
         warnings.push('Telemetry explicitly set cameraIntrinsics to null; coordinates will remain null.');
       } else {
+        if (!isPlainObject(obj.cameraIntrinsics)) {
+          throw new Error('Invalid cameraIntrinsics: expected an object.');
+        }
         const ic = validateCameraIntrinsics(obj.cameraIntrinsics as Partial<CameraIntrinsics>);
         if (!ic.valid) throw new Error(`Invalid cameraIntrinsics: ${ic.error}`);
-        intrinsics = obj.cameraIntrinsics as CameraIntrinsics;
+        intrinsics = obj.cameraIntrinsics as unknown as CameraIntrinsics;
       }
     }
 
@@ -147,9 +166,27 @@ export async function ingestUploadedFile(
         pose = null;
         warnings.push('Telemetry explicitly set gnssPose to null; coordinates will remain null.');
       } else {
+        if (!isPlainObject(obj.gnssPose)) {
+          throw new Error('Invalid gnssPose: expected an object.');
+        }
         const pc = validateGnssPose(obj.gnssPose as Partial<GnssPose>);
         if (!pc.valid) throw new Error(`Invalid gnssPose: ${pc.error}`);
-        pose = obj.gnssPose as GnssPose;
+        pose = obj.gnssPose as unknown as GnssPose;
+      }
+    } else if (obj.gnssTelemetry !== undefined || obj.cameraOrientation !== undefined) {
+      if (obj.gnssTelemetry === null || obj.cameraOrientation === null) {
+        pose = null;
+        warnings.push('Telemetry explicitly nulled gnssTelemetry/cameraOrientation; coordinates will remain null.');
+      } else if (isPlainObject(obj.gnssTelemetry) && isPlainObject(obj.cameraOrientation)) {
+        const mergedPose: Partial<GnssPose> = {
+          ...(obj.gnssTelemetry as Partial<GNSSTelemetry>),
+          ...(obj.cameraOrientation as Partial<CameraOrientation>),
+        };
+        const pc = validateGnssPose(mergedPose);
+        if (!pc.valid) throw new Error(`Invalid gnssTelemetry/cameraOrientation: ${pc.error}`);
+        pose = mergedPose as GnssPose;
+      } else {
+        throw new Error('Both gnssTelemetry and cameraOrientation objects must be provided together.');
       }
     }
 
@@ -159,7 +196,12 @@ export async function ingestUploadedFile(
         throw new Error(`Detections exceed limit of ${SECURITY_LIMITS.MAX_RECORDS} records.`);
       }
       for (let i = 0; i < obj.detections.length; i++) {
-        const d = obj.detections[i] as Record<string, unknown>;
+        const rawItem = obj.detections[i];
+        if (!isPlainObject(rawItem)) {
+          warnings.push(`Skipped record #${i + 1}: detection item is not an object.`);
+          continue;
+        }
+        const d = rawItem;
         const cls = d.object_class as ObjectClass;
         if (!VALID_CLASSES.has(cls)) {
           warnings.push(`Skipped record #${i + 1}: invalid object_class.`);
@@ -283,8 +325,12 @@ export async function ingestUploadedFile(
   const warnings: string[] = [];
 
   for (let i = 0; i < gj.features.length; i++) {
-    const feat = gj.features[i] as Record<string, unknown>;
-    const geom = feat?.geometry as Record<string, unknown> | null;
+    const rawFeat = gj.features[i];
+    if (!isPlainObject(rawFeat)) {
+      warnings.push(`Feature #${i + 1}: skipped non-object feature entry.`);
+      continue;
+    }
+    const geom = isPlainObject(rawFeat.geometry) ? rawFeat.geometry : null;
     if (!geom) {
       warnings.push(`Feature #${i + 1}: null geometry retained.`);
       continue;
@@ -296,7 +342,7 @@ export async function ingestUploadedFile(
       if (!check.valid) {
         throw new Error(`GeoJSON Feature #${i + 1}: ${check.error}`);
       }
-      const props = (feat.properties as Record<string, unknown>) || {};
+      const props = isPlainObject(rawFeat.properties) ? rawFeat.properties : {};
       points.push({
         id: sanitizePlainText(String(props.detection_id || props.id || `GJ-${i + 1}`), 48),
         label: sanitizePlainText(String(props.label || props.object_class || 'Uploaded Point'), 80),

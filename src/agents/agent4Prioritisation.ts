@@ -1,7 +1,7 @@
+import { SCORING_CONFIG } from '../config/constants';
 import type {
   AgentTraceEntry,
   DamageAssessment,
-  DamageSeverity,
   DataProvenance,
   PriorityClassification,
   PriorityZone,
@@ -19,11 +19,11 @@ export interface PriorityWeights {
 }
 
 export const DEFAULT_PRIORITY_WEIGHTS: PriorityWeights = {
-  damageSeverity: 0.30,
-  urgencyOfNeeds: 0.25,
-  populationVulnerability: 0.20,
-  criticalInfrastructureImpact: 0.15,
-  accessibilityConstraint: 0.10,
+  damageSeverity: SCORING_CONFIG.WEIGHTS.damageSeverity,
+  urgencyOfNeeds: SCORING_CONFIG.WEIGHTS.urgencyOfNeeds,
+  populationVulnerability: SCORING_CONFIG.WEIGHTS.populationVulnerability,
+  criticalInfrastructureImpact: SCORING_CONFIG.WEIGHTS.criticalInfrastructureImpact,
+  accessibilityConstraint: SCORING_CONFIG.WEIGHTS.accessibilityConstraint,
 };
 
 export interface Agent4Input {
@@ -44,18 +44,10 @@ export interface Agent4Output {
   trace: AgentTraceEntry;
 }
 
-const SEVERITY_NORMALIZED: Record<DamageSeverity, number> = {
-  Destroyed: 1.0,
-  Major: 0.78,
-  Minor: 0.42,
-  Intact: 0.1,
-  Unknown: 0.55,
-};
-
 function classifyPriorityScore(score: number): PriorityClassification {
-  if (score >= 75) return 'Critical';
-  if (score >= 55) return 'High';
-  if (score >= 35) return 'Medium';
+  if (score >= SCORING_CONFIG.CLASSIFICATION_THRESHOLDS.CRITICAL) return 'Critical';
+  if (score >= SCORING_CONFIG.CLASSIFICATION_THRESHOLDS.HIGH) return 'High';
+  if (score >= SCORING_CONFIG.CLASSIFICATION_THRESHOLDS.MEDIUM) return 'Medium';
   return 'Low';
 }
 
@@ -106,12 +98,12 @@ export async function runAgent4Prioritisation(input: Agent4Input): Promise<Agent
       zoneDetections.length > 0
         ? zoneDetections.reduce((acc, d) => {
             const dmg = damageMap.get(d.detection_id);
-            return acc + SEVERITY_NORMALIZED[dmg?.damage_severity ?? 'Unknown'];
+            return acc + SCORING_CONFIG.SEVERITY_NORMALIZED[dmg?.damage_severity ?? 'Unknown'];
           }, 0) / zoneDetections.length
         : 0.35;
     const damageFactor = Math.min(1, avgSeverityNorm * sevMult);
 
-    // 2. Urgency of observed needs [0..1] (higher when people/stranded vehicles/collapsed structures observed)
+    // 2. Urgency of observed needs [0..1]
     const peopleCount = zoneDetections.filter((d) => d.object_class === 'person').length;
     const vehicleCount = zoneDetections.filter((d) => d.object_class === 'vehicle').length;
     const blockageCount = zoneDetections.filter((d) => d.object_class === 'road_blockage').length;
@@ -152,16 +144,24 @@ export async function runAgent4Prioritisation(input: Agent4Input): Promise<Agent
     const accessibleCount = spatials.filter((s) => s.road_accessible === true).length;
     const blockedCount = spatials.filter((s) => s.road_accessible === false).length;
 
-    let operationalFeasibility: PriorityZone['operational_feasibility'] = 'Feasible';
-    let accessibilityConstraint = 0.25;
+    let operationalFeasibility: PriorityZone['operational_feasibility'];
+    let accessibilityConstraint: number;
 
-    if (roadFactor <= 0.35 || (spatials.length > 0 && accessibleCount === 0 && blockedCount > 0)) {
+    if (
+      roadFactor <= SCORING_CONFIG.INACCESSIBLE_ROAD_FACTOR_THRESHOLD ||
+      (spatials.length > 0 && accessibleCount === 0 && blockedCount > 0)
+    ) {
       operationalFeasibility = 'Inaccessible';
       accessibilityConstraint = 0.95;
-    } else if (roadFactor < 0.75 || blockedCount > 0 || hasMissingTelemetry) {
+    } else if (
+      roadFactor < SCORING_CONFIG.CONSTRAINED_ROAD_FACTOR_THRESHOLD ||
+      blockedCount > 0 ||
+      hasMissingTelemetry
+    ) {
       operationalFeasibility = 'Constrained';
       accessibilityConstraint = Math.min(1, 0.55 + (1 - roadFactor) * 0.4);
     } else {
+      operationalFeasibility = 'Feasible';
       accessibilityConstraint = Math.max(0.15, 0.3 * (1 - roadFactor + 0.5));
     }
 
@@ -229,7 +229,15 @@ export async function runAgent4Prioritisation(input: Agent4Input): Promise<Agent
     };
   });
 
-  rawScoredZones.sort((a, b) => b.priority_score - a.priority_score);
+  // Deterministic multi-level tie-breaking: priority_score -> urgency_score -> damage_severity -> zone_id
+  rawScoredZones.sort((a, b) => {
+    if (b.priority_score !== a.priority_score) return b.priority_score - a.priority_score;
+    if (b.urgency_score !== a.urgency_score) return b.urgency_score - a.urgency_score;
+    if (b.factor_contributions.damage_severity !== a.factor_contributions.damage_severity) {
+      return b.factor_contributions.damage_severity - a.factor_contributions.damage_severity;
+    }
+    return a.zone_id.localeCompare(b.zone_id);
+  });
 
   const priorityZones: PriorityZone[] = rawScoredZones.map((z, idx) => ({
     ...z,
@@ -252,13 +260,18 @@ export async function runAgent4Prioritisation(input: Agent4Input): Promise<Agent
       status: 'completed',
       progress_percent: 100,
       duration_ms: duration,
+      input_references: [
+        `agent-2:${input.damageAssessments.length}`,
+        `agent-3:${input.spatialAssessments.length}`,
+        `zones:${zonesToEvaluate.length}`,
+      ],
       input_summary: `${input.damageAssessments.length} damage assessments + ${input.spatialAssessments.length} spatial evaluations across ${priorityZones.length} zones.`,
       output_summary: `Ranked ${priorityZones.length} zones (${criticalCount} Critical, ${highCount} High) with urgency decoupled from route feasibility.`,
       evidence_references: priorityZones.map(
         (z) => `${z.zone_id}:#${z.priority_rank}(${z.priority_score})`
       ),
       decision_rationale:
-        'Applied transparent normalized weighted index (Damage 30%, Urgency 25%, Vulnerability 20%, Critical Infra 15%, Accessibility 10%).',
+        'Applied transparent normalized weighted index (Damage 30%, Urgency 25%, Vulnerability 20%, Critical Infra 15%, Accessibility 10%) with deterministic multi-level tie-breaking.',
       data_provenance: input.provenance,
       error_message: null,
     },

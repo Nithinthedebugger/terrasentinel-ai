@@ -31,9 +31,11 @@ import type {
   SensorModality,
   StructuredPipelineOutput,
 } from '../types/domain';
+import { logEvent } from '../utils/logger';
 
 export interface UploadedMediaState {
   image: ParsedImageUpload | null;
+  preDisasterImage: ParsedImageUpload | null;
   video: ParsedVideoUpload | null;
   activeVideoFrameIdx: number;
 }
@@ -41,7 +43,7 @@ export interface UploadedMediaState {
 export function useTerraSentinelState() {
   const [activeSection, setActiveSection] = useState<AppSectionId>('command-centre');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [scenarioId, setScenarioId] = useState<ScenarioDataset['id']>('scenario-a');
+  const [scenarioId, setScenarioIdState] = useState<ScenarioDataset['id']>('scenario-a');
   const [mode, setMode] = useState<OperationMode>('demonstration');
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState<boolean | null>(null);
 
@@ -60,6 +62,7 @@ export function useTerraSentinelState() {
   // Uploaded multimodal state
   const [uploadedMedia, setUploadedMedia] = useState<UploadedMediaState>({
     image: null,
+    preDisasterImage: null,
     video: null,
     activeVideoFrameIdx: 0,
   });
@@ -75,6 +78,7 @@ export function useTerraSentinelState() {
   const [userConsentedToExternalAi, setUserConsentedToExternalAi] = useState(false);
   const [uploadStatusMsg, setUploadStatusMsg] = useState<string | null>(null);
   const [uploadErrorMsg, setUploadErrorMsg] = useState<string | null>(null);
+  const [isExtractingMedia, setIsExtractingMedia] = useState(false);
 
   // Configurable processing efficiency settings
   const [videoIntervalSec, setVideoIntervalSec] = useState(1.5);
@@ -102,6 +106,7 @@ export function useTerraSentinelState() {
     useState<DigitalTwinComparison | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const uploadAbortControllerRef = useRef<AbortController | null>(null);
   const lastRunPromiseRef = useRef<Promise<unknown>>(Promise.resolve());
 
   // Check backend Gemini availability quietly on mount
@@ -120,6 +125,20 @@ export function useTerraSentinelState() {
     return () => {
       active = false;
     };
+  }, []);
+
+  const setScenarioId = useCallback((nextId: ScenarioDataset['id']) => {
+    const nextScenario = getScenarioById(nextId);
+    setScenarioIdState(nextId);
+    setApprovalOverrides({});
+    setUploadedDetections(null);
+    setIntrinsicsOverride(undefined);
+    setPoseOverride(undefined);
+    setUploadedGeoPoints([]);
+    setUploadedMedia({ image: null, preDisasterImage: null, video: null, activeVideoFrameIdx: 0 });
+    setUploadStatusMsg(null);
+    setUploadErrorMsg(null);
+    setDigitalTwinParams(getDefaultDigitalTwinParams(nextScenario));
   }, []);
 
   const executePipeline = useCallback(
@@ -204,26 +223,17 @@ export function useTerraSentinelState() {
     ]
   );
 
-  // Compute initial Demonstration Mode state on mount & scenario switch
+  // Compute initial Demonstration Mode state on mount & scenario/weight switch (async only, no sync setState)
   useEffect(() => {
-    setApprovalOverrides({});
-    setUploadedDetections(null);
-    setIntrinsicsOverride(undefined);
-    setPoseOverride(undefined);
-    setUploadedGeoPoints([]);
-    setUploadedMedia({ image: null, video: null, activeVideoFrameIdx: 0 });
-    setUploadStatusMsg(null);
-    setUploadErrorMsg(null);
-    setDigitalTwinParams(getDefaultDigitalTwinParams(scenario));
-
     let cancelled = false;
     const controller = new AbortController();
-    setIsRunning(true);
-    setPipelineError(null);
 
     const startInit = async () => {
       await lastRunPromiseRef.current.catch(() => undefined);
       if (cancelled || controller.signal.aborted) return;
+
+      setIsRunning(true);
+      setPipelineError(null);
 
       const runPromise = runSequentialIntelligencePipeline({
         scenario,
@@ -260,10 +270,9 @@ export function useTerraSentinelState() {
     };
   }, [scenario, priorityWeights]);
 
-  // Recompute Digital Twin whenever baseline pipelineOutput or digitalTwinParams change
+  // Recompute Digital Twin asynchronously whenever baseline pipelineOutput or digitalTwinParams change
   useEffect(() => {
     if (!pipelineOutput) {
-      setDigitalTwinComparison(null);
       return;
     }
     let active = true;
@@ -304,9 +313,15 @@ export function useTerraSentinelState() {
       pipelineOutput.priority_zones,
       pipelineOutput.resource_deployment_plan,
       digitalTwinParams
-    ).then((cmp) => {
-      if (active) setDigitalTwinComparison(cmp);
-    });
+    )
+      .then((cmp) => {
+        if (active) setDigitalTwinComparison(cmp);
+      })
+      .catch((err) => {
+        logEvent('error', 'digital-twin', 'Simulation recalculation failed.', {
+          message: err instanceof Error ? err.message : 'unknown',
+        });
+      });
 
     return () => {
       active = false;
@@ -320,27 +335,54 @@ export function useTerraSentinelState() {
     }
   }, []);
 
+  const cancelMediaExtraction = useCallback(() => {
+    if (uploadAbortControllerRef.current) {
+      uploadAbortControllerRef.current.abort();
+      setIsExtractingMedia(false);
+      setUploadStatusMsg('Media frame extraction cancelled by operator.');
+      setLiveAnnouncement('Media frame extraction cancelled.');
+    }
+  }, []);
+
   const handleFileUpload = useCallback(
     async (file: File) => {
       setUploadErrorMsg(null);
       setUploadStatusMsg(null);
+      if (uploadAbortControllerRef.current) {
+        uploadAbortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      uploadAbortControllerRef.current = controller;
+      setIsExtractingMedia(true);
+
       try {
         const result = await ingestUploadedFile(file, {
           videoIntervalSec,
           maxVideoFrames,
           maxImageDimension,
+          signal: controller.signal,
         });
         if (result.kind === 'image') {
-          setUploadedMedia({ image: result, video: null, activeVideoFrameIdx: 0 });
+          setUploadedMedia((prev) => ({
+            ...prev,
+            image: result,
+            video: null,
+            activeVideoFrameIdx: 0,
+          }));
           setUploadStatusMsg(
-            `Validated image "${result.fileName}" (${result.width}×${result.height} px, ${result.mimeType}).`
+            `Validated image "${result.fileName}" (${result.width}×${result.height} px, ${result.mimeType}, ${result.processingDurationMs} ms).`
           );
           setLiveAnnouncement(`Image ${result.fileName} validated and staged.`);
         } else if (result.kind === 'video') {
-          setUploadedMedia({ image: null, video: result, activeVideoFrameIdx: 0 });
+          setUploadedMedia((prev) => ({
+            ...prev,
+            image: null,
+            video: result,
+            activeVideoFrameIdx: 0,
+          }));
           setSelectedModality('UAV');
           setUploadStatusMsg(
-            `Sampled ${result.frames.length} frames from UAV video "${result.fileName}".`
+            `Sampled ${result.frames.length} frames from UAV video "${result.fileName}" in ${result.processingDurationMs} ms.`
           );
           setLiveAnnouncement(`Extracted ${result.frames.length} UAV frames.`);
         } else if (result.kind === 'telemetry-json') {
@@ -363,16 +405,52 @@ export function useTerraSentinelState() {
           setLiveAnnouncement(`Imported ${result.points.length} GeoJSON point markers.`);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'File validation failed.';
-        setUploadErrorMsg(msg);
-        setLiveAnnouncement(`Upload rejected: ${msg}`);
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          const msg = err instanceof Error ? err.message : 'File validation failed.';
+          setUploadErrorMsg(msg);
+          setLiveAnnouncement(`Upload rejected: ${msg}`);
+        }
+      } finally {
+        setIsExtractingMedia(false);
+        if (uploadAbortControllerRef.current === controller) {
+          uploadAbortControllerRef.current = null;
+        }
       }
     },
     [videoIntervalSec, maxVideoFrames, maxImageDimension]
   );
 
+  const handlePreDisasterUpload = useCallback(
+    async (file: File) => {
+      setUploadErrorMsg(null);
+      try {
+        const result = await ingestUploadedFile(file, {
+          maxImageDimension,
+        });
+        if (result.kind !== 'image') {
+          throw new Error('Pre-disaster baseline upload must be a JPEG, PNG, or WebP image.');
+        }
+        setUploadedMedia((prev) => ({ ...prev, preDisasterImage: result }));
+        setUploadStatusMsg(
+          `Staged pre-disaster reference image "${result.fileName}" (${result.width}×${result.height} px).`
+        );
+        setLiveAnnouncement(`Pre-disaster image ${result.fileName} loaded for comparison.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Pre-disaster image validation failed.';
+        setUploadErrorMsg(msg);
+        setLiveAnnouncement(`Pre-disaster upload rejected: ${msg}`);
+      }
+    },
+    [maxImageDimension]
+  );
+
+  const clearPreDisasterImage = useCallback(() => {
+    setUploadedMedia((prev) => ({ ...prev, preDisasterImage: null }));
+    setUploadStatusMsg('Cleared uploaded pre-disaster image; reverted to synthetic baseline comparison.');
+  }, []);
+
   const clearUploadedOverrides = useCallback(() => {
-    setUploadedMedia({ image: null, video: null, activeVideoFrameIdx: 0 });
+    setUploadedMedia({ image: null, preDisasterImage: null, video: null, activeVideoFrameIdx: 0 });
     setUploadedDetections(null);
     setIntrinsicsOverride(undefined);
     setPoseOverride(undefined);
@@ -403,6 +481,8 @@ export function useTerraSentinelState() {
       },
     };
   }, [pipelineOutput, approvalOverrides]);
+
+  const effectiveTwinComparison = pipelineOutput ? digitalTwinComparison : null;
 
   return {
     activeSection,
@@ -435,7 +515,11 @@ export function useTerraSentinelState() {
     setUserConsentedToExternalAi,
     uploadStatusMsg,
     uploadErrorMsg,
+    isExtractingMedia,
+    cancelMediaExtraction,
     handleFileUpload,
+    handlePreDisasterUpload,
+    clearPreDisasterImage,
     clearUploadedOverrides,
     videoIntervalSec,
     setVideoIntervalSec,
@@ -455,6 +539,6 @@ export function useTerraSentinelState() {
     digitalTwinParams,
     setDigitalTwinParams,
     resetDigitalTwinParams: () => setDigitalTwinParams(getDefaultDigitalTwinParams(scenario)),
-    digitalTwinComparison,
+    digitalTwinComparison: effectiveTwinComparison,
   };
 }

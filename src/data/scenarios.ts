@@ -15,6 +15,7 @@ export const SCENARIOS: ScenarioDataset[] = [
     uavImageUrl: '/src/assets/images/scenario_a_uav_flood_1796104301496.jpg',
     imageWidth: 1280,
     imageHeight: 720,
+    preCaptureTimestamp: '2026-10-15T06:30:00Z',
     preDisasterNote:
       'Baseline dry-season Sentinel-2 / Cartosat synthetic reference: arterial roads clear, storm drains unobstructed, coastal causeway passable.',
     postDisasterNote:
@@ -489,6 +490,7 @@ export const SCENARIOS: ScenarioDataset[] = [
     uavImageUrl: '/src/assets/images/scenario_b_uav_quake_1796104303116.jpg',
     imageWidth: 1280,
     imageHeight: 720,
+    preCaptureTimestamp: '2026-10-12T08:00:00Z',
     preDisasterNote:
       'Baseline municipal cadastral ortho: intact 5-story concrete residential towers, clear 4-lane civic avenue, unobstructed hospital access.',
     postDisasterNote:
@@ -894,6 +896,7 @@ export const SCENARIOS: ScenarioDataset[] = [
     uavImageUrl: '/src/assets/images/scenario_c_uav_landslide_1796104304211.jpg',
     imageWidth: 1280,
     imageHeight: 720,
+    preCaptureTimestamp: '2026-10-08T07:15:00Z',
     preDisasterNote:
       'Baseline vegetated terrace slope and uninterrupted two-lane mountain highway corridor.',
     postDisasterNote:

@@ -1,3 +1,4 @@
+import { WGS84_CONSTANTS } from '../config/constants';
 import {
   evaluateGeoreferencingBenchmark,
   getGroundAnchorPixel,
@@ -39,8 +40,8 @@ export async function runAgent3SpatialReasoning(input: Agent3Input): Promise<Age
   if (input.signal?.aborted) {
     throw new DOMException('Agent 3 execution cancelled.', 'AbortError');
   }
-  if (input.detections.length === 0) {
-    throw new Error('Agent 3 requires validated detections and damage records.');
+  if (!Array.isArray(input.detections) || !Array.isArray(input.damageAssessments)) {
+    throw new Error('Agent 3 requires validated detections and damage arrays from upstream agents.');
   }
 
   const intrinsics =
@@ -164,7 +165,7 @@ export async function runAgent3SpatialReasoning(input: Agent3Input): Promise<Age
     input.provenance === 'User Uploaded Telemetry'
       ? 'User Telemetry Benchmark'
       : 'Synthetic Independent Reference Benchmark',
-    10
+    WGS84_CONSTANTS.SYNTHETIC_BENCHMARK_TARGET_METERS
   );
 
   const validCount = spatialAssessments.filter((s) => s.telemetry_status === 'valid').length;
@@ -184,11 +185,19 @@ export async function runAgent3SpatialReasoning(input: Agent3Input): Promise<Age
       status: 'completed',
       progress_percent: 100,
       duration_ms: duration,
+      input_references: [
+        ...(input.detections.length > 0
+          ? input.detections.map((d) => `agent-2:${d.detection_id}`)
+          : ['agent-2:empty-dataset']),
+        `checkpoints:${input.scenario.checkpoints.length}`,
+        `road-edges:${input.scenario.roadSegments.length}`,
+      ],
       input_summary: `${input.detections.length} detections + ${input.scenario.checkpoints.length} independent checkpoints + ${input.scenario.roadSegments.length} road edges.`,
       output_summary: `Georeferenced ${validCount}/${input.detections.length} detections; ${accessibleCount} have verified-open road paths; benchmark MPE = ${benchmark.meanPositionalErrorMeters !== null ? `${benchmark.meanPositionalErrorMeters}m` : 'N/A'}.`,
-      evidence_references: spatialAssessments.map(
-        (s) => `${s.detection_id}:${s.telemetry_status}`
-      ),
+      evidence_references:
+        spatialAssessments.length > 0
+          ? spatialAssessments.map((s) => `${s.detection_id}:${s.telemetry_status}`)
+          : ['empty-dataset'],
       decision_rationale:
         'Computed WGS84 ground intersections strictly via deterministic pinhole matrix math and Dijkstra road graph excluding blocked segments.',
       data_provenance: 'Deterministic Local Pipeline',

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Clock } from 'lucide-react';
 import type { ResourceAllocationItem, ResourceDeploymentPlan } from '../types/domain';
 
@@ -12,6 +12,53 @@ export const ResourcePlannerPage: React.FC<ResourcePlannerPageProps> = ({
   onSetApproval,
 }) => {
   const [confirmTarget, setConfirmTarget] = useState<ResourceAllocationItem | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!confirmTarget) return;
+
+    // Move initial keyboard focus into the modal
+    cancelBtnRef.current?.focus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setConfirmTarget(null);
+        triggerBtnRef.current?.focus();
+        return;
+      }
+
+      if (e.key === 'Tab' && modalRef.current) {
+        const focusable = modalRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !modalRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !modalRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [confirmTarget]);
+
+  const closeModal = () => {
+    setConfirmTarget(null);
+    setTimeout(() => triggerBtnRef.current?.focus(), 0);
+  };
 
   if (!plan) {
     return (
@@ -164,8 +211,11 @@ export const ResourcePlannerPage: React.FC<ResourcePlannerPageProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setConfirmTarget(alloc)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#14B8A6] text-[#070B14] text-xs font-bold hover:bg-[#2DD4BF]"
+                  onClick={(e) => {
+                    triggerBtnRef.current = e.currentTarget;
+                    setConfirmTarget(alloc);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-[#14B8A6] text-[#070B14] text-xs font-bold hover:bg-[#2DD4BF]"
                 >
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Approve (Simulated)</span>
@@ -173,7 +223,7 @@ export const ResourcePlannerPage: React.FC<ResourcePlannerPageProps> = ({
                 <button
                   type="button"
                   onClick={() => onSetApproval(alloc.allocation_id, 'Deferred')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 text-[#F8FAFC] text-xs font-medium hover:bg-slate-700"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg bg-slate-800 border border-slate-600 text-[#F8FAFC] text-xs font-medium hover:bg-slate-700"
                 >
                   <Clock className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Defer</span>
@@ -212,27 +262,32 @@ export const ResourcePlannerPage: React.FC<ResourcePlannerPageProps> = ({
         ))}
       </section>
 
-      {/* Accessible Confirmation Modal for Simulated Approval */}
+      {/* Accessible Confirmation Modal with Focus Trap, Escape Handling, and Focus Restoration */}
       {confirmTarget && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="approval-dialog-title"
+          aria-describedby="approval-dialog-desc"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
         >
-          <div className="bg-[#101827] border border-slate-700 rounded-xl max-w-md w-full p-5 space-y-4">
+          <div
+            ref={modalRef}
+            className="bg-[#101827] border border-slate-500 rounded-xl max-w-md w-full p-5 space-y-4"
+          >
             <h2 id="approval-dialog-title" className="text-base font-bold text-[#F8FAFC]">
               Confirm Simulated Resource Approval
             </h2>
-            <p className="text-xs text-[#CBD5E1] leading-relaxed">
+            <p id="approval-dialog-desc" className="text-xs text-[#CBD5E1] leading-relaxed">
               Approve advisory allocation <strong>{confirmTarget.allocation_id}</strong> for{' '}
               <strong>{confirmTarget.zone_name}</strong>? This prototype does not connect to real emergency dispatch services; field command verification is required before real-world action.
             </p>
             <div className="flex justify-end gap-2">
               <button
+                ref={cancelBtnRef}
                 type="button"
-                onClick={() => setConfirmTarget(null)}
-                className="px-3.5 py-2 rounded-lg bg-slate-800 text-xs font-medium text-[#F8FAFC]"
+                onClick={closeModal}
+                className="px-3.5 py-2 min-h-[36px] rounded-lg bg-slate-800 border border-slate-500 text-xs font-medium text-[#F8FAFC] hover:bg-slate-700"
               >
                 Cancel
               </button>
@@ -240,9 +295,9 @@ export const ResourcePlannerPage: React.FC<ResourcePlannerPageProps> = ({
                 type="button"
                 onClick={() => {
                   onSetApproval(confirmTarget.allocation_id, 'Approved (Simulated)');
-                  setConfirmTarget(null);
+                  closeModal();
                 }}
-                className="px-4 py-2 rounded-lg bg-[#14B8A6] text-[#070B14] text-xs font-bold"
+                className="px-4 py-2 min-h-[36px] rounded-lg bg-[#14B8A6] text-[#070B14] text-xs font-bold hover:bg-[#2DD4BF]"
               >
                 Confirm Simulated Approval
               </button>

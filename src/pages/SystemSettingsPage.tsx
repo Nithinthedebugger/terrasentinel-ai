@@ -88,15 +88,15 @@ export const SystemSettingsPage: React.FC<SystemSettingsPageProps> = ({
             </div>
           </div>
 
-          <div className="flex items-start gap-2.5 pt-2 border-t border-slate-800">
+          <div className="flex items-start gap-3 pt-2 border-t border-slate-800">
             <input
               id="online-tiles-toggle"
               type="checkbox"
               checked={enableOnlineTiles}
               onChange={(e) => onToggleOnlineTiles(e.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-[#00D9FF]"
+              className="mt-0.5 h-5 w-5 min-w-[20px] accent-[#00D9FF] border border-slate-500 rounded cursor-pointer"
             />
-            <label htmlFor="online-tiles-toggle" className="text-xs text-[#CBD5E1]">
+            <label htmlFor="online-tiles-toggle" className="text-xs text-[#CBD5E1] cursor-pointer leading-relaxed">
               Enable optional OpenStreetMap basemap tiles (requires internet access; when unchecked, Leaflet uses the bundled offline vector grid).
             </label>
           </div>
@@ -161,7 +161,7 @@ export const SystemSettingsPage: React.FC<SystemSettingsPageProps> = ({
                 id="cfg-max-dim"
                 value={maxImageDimension}
                 onChange={(e) => onChangeMaxImageDimension(Number(e.target.value))}
-                className="w-full bg-[#070B14] border border-slate-700 rounded-lg px-2.5 py-1.5 text-[#F8FAFC]"
+                className="w-full bg-[#070B14] border border-slate-500 rounded-lg px-2.5 py-1.5 min-h-[34px] text-[#F8FAFC]"
               >
                 <option value={640}>640 px (Ultra-Low Bandwidth)</option>
                 <option value={960}>960 px (Balanced)</option>

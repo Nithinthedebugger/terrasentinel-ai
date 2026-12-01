@@ -5,6 +5,7 @@ import { runAgent4Prioritisation, type PriorityWeights } from './agent4Prioritis
 import { runAgent5ResponsePlanning } from './agent5ResponsePlanning';
 import { buildGeoJsonFeatureCollection } from '../exporters/exportGenerators';
 import type {
+  AgentExecutionResult,
   AgentTraceEntry,
   CameraIntrinsics,
   CombinedDetectionRecord,
@@ -50,6 +51,7 @@ export function createInitialTrace(provenance: DataProvenance = 'Synthetic Demon
     status: 'pending',
     progress_percent: 0,
     duration_ms: 0,
+    input_references: [],
     input_summary: 'Awaiting upstream stage execution.',
     output_summary: 'Pending.',
     evidence_references: [],
@@ -221,15 +223,21 @@ export async function runSequentialIntelligencePipeline(
       throw err;
     }
 
-    // Build combined detection records & structured output contract
+    // Build combined detection records & validate upstream handoff completeness explicitly
     const damageMap = new Map(a2Out.assessments.map((d) => [d.detection_id, d]));
     const spatialMap = new Map(a3Out.spatialAssessments.map((s) => [s.detection_id, s]));
     const zoneMap = new Map(a4Out.priorityZones.map((z) => [z.zone_id, z]));
     const fallbackZone = a4Out.priorityZones[0];
 
     const detections: CombinedDetectionRecord[] = a1Out.detections.map((det) => {
-      const dmg = damageMap.get(det.detection_id)!;
-      const spa = spatialMap.get(det.detection_id)!;
+      const dmg = damageMap.get(det.detection_id);
+      const spa = spatialMap.get(det.detection_id);
+      if (!dmg) {
+        throw new Error(`Upstream handoff incomplete: Agent 2 missing damage assessment for ${det.detection_id}.`);
+      }
+      if (!spa) {
+        throw new Error(`Upstream handoff incomplete: Agent 3 missing spatial assessment for ${det.detection_id}.`);
+      }
       const zone = (det.zone_id ? zoneMap.get(det.zone_id) : undefined) ?? fallbackZone;
 
       const recommendedAction =
@@ -317,5 +325,48 @@ export async function runSequentialIntelligencePipeline(
     };
   } finally {
     activeExecutionLock = false;
+  }
+}
+
+export async function runPipelineWithResult(
+  options: PipelineRunOptions
+): Promise<AgentExecutionResult<StructuredPipelineOutput>> {
+  const capturedTrace: AgentTraceEntry[] = [];
+  try {
+    const data = await runSequentialIntelligencePipeline({
+      ...options,
+      onStageUpdate: (trace) => {
+        capturedTrace.splice(0, capturedTrace.length, ...trace);
+        options.onStageUpdate?.(trace);
+      },
+    });
+    return {
+      status: 'completed',
+      execution_id: data.execution_id,
+      data,
+      trace: data.agent_trace,
+    };
+  } catch (err) {
+    const cancelled = err instanceof DOMException && err.name === 'AbortError';
+    const failedEntry =
+      capturedTrace.find((t) => t.status === (cancelled ? 'cancelled' : 'failed')) ??
+      capturedTrace[0];
+    const agentId = failedEntry?.agent_id ?? 'agent-1';
+    if (cancelled) {
+      return {
+        status: 'cancelled',
+        execution_id: `EXEC-CANCEL-${Date.now().toString(36).toUpperCase()}`,
+        cancelled_agent_id: agentId,
+        reason: err instanceof Error ? err.message : 'Execution cancelled by operator.',
+        trace: capturedTrace,
+      };
+    }
+    return {
+      status: 'failed',
+      execution_id: `EXEC-FAIL-${Date.now().toString(36).toUpperCase()}`,
+      failed_agent_id: agentId,
+      error: err instanceof Error ? err.message : 'Pipeline execution failed.',
+      trace: capturedTrace,
+    };
   }
 }

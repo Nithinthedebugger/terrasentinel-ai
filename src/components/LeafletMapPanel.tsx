@@ -9,8 +9,16 @@ import type {
   RoadNode,
   RoadSegment,
 } from '../types/domain';
-import { evaluateRoadAccessibility } from '../georeferencing/routing';
-import { SeverityLabel } from './SeverityBadge';
+import { GeospatialDetectionTable } from './GeospatialDetectionTable';
+import {
+  createOfflineGridLayer,
+  type MapLayerGroups,
+  renderDetectionsLayer,
+  renderFacilitiesLayer,
+  renderRoadsLayer,
+  renderSimulatedRoutesLayer,
+  renderZonesLayer,
+} from './mapLayers';
 
 interface LeafletMapPanelProps {
   center: [number, number];
@@ -27,18 +35,6 @@ interface LeafletMapPanelProps {
   enableOnlineTiles: boolean;
   heightClass?: string;
 }
-
-const SEVERITY_HEX: Record<string, string> = {
-  Destroyed: '#F87171',
-  Critical: '#F87171',
-  Major: '#FBBF24',
-  High: '#FBBF24',
-  Minor: '#00D9FF',
-  Medium: '#00D9FF',
-  Intact: '#4ADE80',
-  Low: '#4ADE80',
-  Unknown: '#94A3B8',
-};
 
 export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
   center,
@@ -57,16 +53,8 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
-  const layersRef = useRef<{
-    tile?: L.TileLayer;
-    grid?: L.GridLayer;
-    zones?: L.LayerGroup;
-    roads?: L.LayerGroup;
-    routes?: L.LayerGroup;
-    facilities?: L.LayerGroup;
-    detections?: L.LayerGroup;
-    uploaded?: L.LayerGroup;
-  }>({});
+  const initialViewRef = useRef<{ center: [number, number]; zoom: number }>({ center, zoom });
+  const layersRef = useRef<MapLayerGroups>({});
 
   const [showDetections, setShowDetections] = useState(true);
   const [showRoads, setShowRoads] = useState(true);
@@ -92,51 +80,18 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
     });
   }, [detections, searchQuery, severityFilter]);
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once with initialViewRef (recenter handled in separate effect)
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return;
 
     const map = L.map(mapContainerRef.current, {
-      center,
-      zoom,
+      center: initialViewRef.current.center,
+      zoom: initialViewRef.current.zoom,
       zoomControl: true,
       attributionControl: false,
     });
 
-    // Built-in offline calibrated aerospace grid layer (no external network requests)
-    const OfflineGrid = L.GridLayer.extend({
-      createTile(coords: L.Coords) {
-        const tile = document.createElement('canvas');
-        const size = this.getTileSize();
-        tile.width = size.x;
-        tile.height = size.y;
-        const ctx = tile.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#070B14';
-          ctx.fillRect(0, 0, size.x, size.y);
-          ctx.strokeStyle = 'rgba(0, 217, 255, 0.08)';
-          ctx.lineWidth = 1;
-          ctx.strokeRect(0, 0, size.x, size.y);
-          ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
-          for (let i = 64; i < size.x; i += 64) {
-            ctx.beginPath();
-            ctx.moveTo(i, 0);
-            ctx.lineTo(i, size.y);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.moveTo(0, i);
-            ctx.lineTo(size.x, i);
-            ctx.stroke();
-          }
-          ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
-          ctx.font = '10px monospace';
-          ctx.fillText(`Z${coords.z} ${coords.x}:${coords.y}`, 6, 14);
-        }
-        return tile;
-      },
-    });
-
-    const gridLayer = new (OfflineGrid as unknown as { new (): L.GridLayer })();
+    const gridLayer = createOfflineGridLayer();
     gridLayer.addTo(map);
 
     layersRef.current = {
@@ -183,10 +138,17 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
     }
   }, [enableOnlineTiles]);
 
-  // Render vector layers
+  // Render vector layers cleanly
   useEffect(() => {
     const layers = layersRef.current;
-    if (!layers.zones || !layers.roads || !layers.routes || !layers.facilities || !layers.detections || !layers.uploaded) {
+    if (
+      !layers.zones ||
+      !layers.roads ||
+      !layers.routes ||
+      !layers.facilities ||
+      !layers.detections ||
+      !layers.uploaded
+    ) {
       return;
     }
 
@@ -198,136 +160,19 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
     layers.uploaded.clearLayers();
 
     if (showZones) {
-      const priorityById = new Map(priorityZones.map((p) => [p.zone_id, p]));
-      for (const z of populationZones) {
-        if (z.polygon.length < 3) continue;
-        const p = priorityById.get(z.id);
-        const color = SEVERITY_HEX[p?.classification ?? 'Medium'] ?? '#00D9FF';
-        const poly = L.polygon(z.polygon, {
-          color,
-          weight: 1.5,
-          fillColor: color,
-          fillOpacity: 0.14,
-        });
-        const popupEl = document.createElement('div');
-        const titleEl = document.createElement('strong');
-        titleEl.textContent = z.name;
-        const descEl = document.createElement('div');
-        descEl.style.fontSize = '12px';
-        descEl.style.marginTop = '4px';
-        descEl.textContent = p
-          ? `Rank #${p.priority_rank} (${p.classification}, ${p.priority_score}/100) · Feasibility: ${p.operational_feasibility}`
-          : z.description;
-        popupEl.append(titleEl, descEl);
-        poly.bindPopup(popupEl);
-        poly.addTo(layers.zones);
-      }
+      renderZonesLayer(layers.zones, populationZones, priorityZones);
     }
-
     if (showRoads) {
-      for (const seg of roadSegments) {
-        const color =
-          seg.status === 'blocked'
-            ? '#F87171'
-            : seg.status === 'unknown'
-            ? '#FBBF24'
-            : '#14B8A6';
-        const line = L.polyline(seg.coordinates, {
-          color,
-          weight: seg.status === 'blocked' ? 5 : 3.5,
-          dashArray: seg.status === 'unknown' ? '6 6' : undefined,
-          opacity: 0.9,
-        });
-        const popupEl = document.createElement('div');
-        const titleEl = document.createElement('strong');
-        titleEl.textContent = `${seg.name} (${seg.status.toUpperCase()})`;
-        const noteEl = document.createElement('div');
-        noteEl.style.fontSize = '12px';
-        noteEl.textContent = seg.hazardNote || `${seg.distanceMeters} m corridor`;
-        popupEl.append(titleEl, noteEl);
-        line.bindPopup(popupEl);
-        line.addTo(layers.roads);
-      }
+      renderRoadsLayer(layers.roads, roadSegments);
     }
-
     if (showRoutes) {
-      const depot = facilities.find((f) => f.type === 'depot') ?? facilities[0];
-      if (depot) {
-        for (const pz of priorityZones) {
-          if (pz.centroid_lat === null || pz.centroid_lon === null) continue;
-          const res = evaluateRoadAccessibility(
-            depot.lat,
-            depot.lon,
-            pz.centroid_lat,
-            pz.centroid_lon,
-            roadNodes,
-            roadSegments,
-            { strictVerifiedOnly: true }
-          );
-          if (res.feasible && res.pathCoordinates.length >= 2) {
-            L.polyline(res.pathCoordinates, {
-              color: '#00D9FF',
-              weight: 2.5,
-              dashArray: '4 5',
-              opacity: 0.95,
-            }).addTo(layers.routes);
-          }
-        }
-      }
+      renderSimulatedRoutesLayer(layers.routes, facilities, priorityZones, roadNodes, roadSegments);
     }
-
     if (showFacilities) {
-      for (const fac of facilities) {
-        const badgeLetter =
-          fac.type === 'hospital' ? 'H' : fac.type === 'shelter' ? 'S' : 'D';
-        const bg =
-          fac.type === 'hospital'
-            ? '#14B8A6'
-            : fac.type === 'shelter'
-            ? '#00D9FF'
-            : '#FBBF24';
-        const icon = L.divIcon({
-          className: '',
-          html: `<div style="width:24px;height:24px;border-radius:6px;background:${bg};color:#070B14;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2px solid #070B14;">${badgeLetter}</div>`,
-          iconSize: [24, 24],
-          iconAnchor: [12, 12],
-        });
-        const marker = L.marker([fac.lat, fac.lon], { icon });
-        const popupEl = document.createElement('div');
-        const titleEl = document.createElement('strong');
-        titleEl.textContent = fac.name;
-        const metaEl = document.createElement('div');
-        metaEl.style.fontSize = '12px';
-        metaEl.textContent = `${fac.type.toUpperCase()} · Status: ${fac.operationalStatus}${fac.capacity ? ` · Cap: ${fac.capacity}` : ''}`;
-        popupEl.append(titleEl, metaEl);
-        marker.bindPopup(popupEl);
-        marker.addTo(layers.facilities);
-      }
+      renderFacilitiesLayer(layers.facilities, facilities);
     }
-
     if (showDetections) {
-      for (const det of filteredDetections) {
-        if (det.latitude === null || det.longitude === null) continue;
-        const isSelected = det.detection_id === selectedDetectionId;
-        const color = SEVERITY_HEX[det.damage_severity] ?? '#CBD5E1';
-        const circle = L.circleMarker([det.latitude, det.longitude], {
-          radius: isSelected ? 10 : 7,
-          color: isSelected ? '#FFFFFF' : '#070B14',
-          weight: isSelected ? 2.5 : 1.5,
-          fillColor: color,
-          fillOpacity: 0.92,
-        });
-        const popupEl = document.createElement('div');
-        const titleEl = document.createElement('strong');
-        titleEl.textContent = `${det.detection_id} · ${det.object_class}`;
-        const detailEl = document.createElement('div');
-        detailEl.style.fontSize = '12px';
-        detailEl.textContent = `Damage: ${det.damage_severity} · ${det.sensor_modality} · (${det.latitude.toFixed(5)}, ${det.longitude.toFixed(5)})`;
-        popupEl.append(titleEl, detailEl);
-        circle.bindPopup(popupEl);
-        circle.on('click', () => onSelectDetection(det.detection_id));
-        circle.addTo(layers.detections);
-      }
+      renderDetectionsLayer(layers.detections, filteredDetections, selectedDetectionId, onSelectDetection);
     }
 
     for (const pt of uploadedGeoPoints) {
@@ -376,7 +221,7 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search detection ID or class"
               aria-label="Search map detections"
-              className="pl-8 pr-3 py-1.5 rounded-lg bg-[#070B14] border border-slate-700 text-xs text-[#F8FAFC] placeholder:text-slate-400"
+              className="pl-8 pr-3 py-1.5 min-h-[34px] rounded-lg bg-[#070B14] border border-slate-500 text-xs text-[#F8FAFC] placeholder:text-slate-400"
             />
           </div>
 
@@ -384,7 +229,7 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
             value={severityFilter}
             onChange={(e) => setSeverityFilter(e.target.value)}
             aria-label="Filter map detections by damage severity"
-            className="bg-[#070B14] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-[#F8FAFC]"
+            className="bg-[#070B14] border border-slate-500 rounded-lg px-2.5 py-1.5 min-h-[34px] text-xs text-[#F8FAFC]"
           >
             <option value="ALL">All Severities</option>
             <option value="Destroyed">Destroyed</option>
@@ -408,10 +253,10 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
               type="button"
               aria-pressed={item.state}
               onClick={item.toggle}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+              className={`px-2.5 py-1 min-h-[32px] rounded-md text-xs font-medium border transition-colors ${
                 item.state
                   ? 'bg-[#00D9FF]/15 border-[#00D9FF]/60 text-[#F8FAFC]'
-                  : 'bg-[#070B14] border-slate-800 text-[#CBD5E1]'
+                  : 'bg-[#070B14] border-slate-600 text-[#CBD5E1]'
               }`}
             >
               {item.label}
@@ -421,7 +266,7 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
             type="button"
             onClick={() => mapInstanceRef.current?.setView(center, zoom)}
             aria-label="Reset map zoom and center"
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-[#070B14] border border-slate-700 hover:border-[#00D9FF] text-[#CBD5E1] hover:text-[#F8FAFC]"
+            className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] rounded-md text-xs font-medium bg-[#070B14] border border-slate-500 hover:border-[#00D9FF] text-[#CBD5E1] hover:text-[#F8FAFC]"
           >
             <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Center</span>
@@ -463,69 +308,20 @@ export const LeafletMapPanel: React.FC<LeafletMapPanelProps> = ({
           </span>
         </div>
         <span className="font-mono tabular-nums text-[11px]">
-          {enableOnlineTiles ? 'Vector + OSM Tiles' : 'Offline Vector Grid Mode'}
+          {enableOnlineTiles ? 'Vector + OSM Tiles (Simulated Layer)' : 'Offline Vector Grid (Simulated Demo GIS)'}
         </span>
       </div>
 
-      {/* Accessible Geographic Alternative Table (synchronized selection) */}
-      <div className="overflow-x-auto border border-slate-800 rounded-xl bg-[#070B14]/70">
-        <table className="w-full text-left border-collapse text-xs">
-          <caption className="sr-only">
-            Accessible geographic detection coordinates and severity table synchronized with map markers
-          </caption>
-          <thead>
-            <tr className="border-b border-slate-800 text-[#CBD5E1] bg-[#101827]">
-              <th scope="col" className="py-2.5 px-3 font-medium">ID</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Class</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Damage</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Modality</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Latitude</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Longitude</th>
-              <th scope="col" className="py-2.5 px-3 font-medium">Telemetry</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredDetections.map((det) => {
-              const selected = det.detection_id === selectedDetectionId;
-              return (
-                <tr
-                  key={det.detection_id}
-                  className={`border-b border-slate-800/70 transition-colors ${
-                    selected ? 'bg-[#00D9FF]/12' : 'hover:bg-slate-900/60'
-                  }`}
-                >
-                  <td className="py-2 px-3 font-mono tabular-nums">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectDetection(det.detection_id);
-                        if (det.latitude !== null && det.longitude !== null) {
-                          mapInstanceRef.current?.panTo([det.latitude, det.longitude]);
-                        }
-                      }}
-                      className="text-[#00D9FF] hover:underline font-medium text-left"
-                    >
-                      {det.detection_id}
-                    </button>
-                  </td>
-                  <td className="py-2 px-3 capitalize text-[#F8FAFC]">{det.object_class.replace('_', ' ')}</td>
-                  <td className="py-2 px-3">
-                    <SeverityLabel level={det.damage_severity} />
-                  </td>
-                  <td className="py-2 px-3 text-[#CBD5E1]">{det.sensor_modality}</td>
-                  <td className="py-2 px-3 font-mono tabular-nums text-[#F8FAFC]">
-                    {det.latitude !== null ? det.latitude.toFixed(6) : 'null'}
-                  </td>
-                  <td className="py-2 px-3 font-mono tabular-nums text-[#F8FAFC]">
-                    {det.longitude !== null ? det.longitude.toFixed(6) : 'null'}
-                  </td>
-                  <td className="py-2 px-3 font-mono text-[#CBD5E1]">{det.telemetry_status}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      <GeospatialDetectionTable
+        detections={filteredDetections}
+        selectedDetectionId={selectedDetectionId}
+        onSelectDetectionRow={(det) => {
+          onSelectDetection(det.detection_id);
+          if (det.latitude !== null && det.longitude !== null) {
+            mapInstanceRef.current?.panTo([det.latitude, det.longitude]);
+          }
+        }}
+      />
     </div>
   );
 };

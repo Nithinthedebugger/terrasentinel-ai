@@ -28,15 +28,20 @@ export interface CameraIntrinsics {
   principalPointY: number;
 }
 
-export interface GnssPose {
+export interface CameraOrientation {
+  yawDeg: number; // Clockwise from True North (0 = North, 90 = East)
+  pitchDeg: number; // Relative to horizon (-90 = Nadir straight down, -45 = oblique down)
+  rollDeg: number; // Rotation around optical axis
+}
+
+export interface GNSSTelemetry {
   latitude: number;
   longitude: number;
   altitudeAglMeters: number;
-  yawDeg: number;   // Clockwise from True North (0 = North, 90 = East)
-  pitchDeg: number; // Relative to horizon (-90 = Nadir straight down, -45 = oblique down)
-  rollDeg: number;  // Rotation around optical axis
   timestamp: string;
 }
+
+export interface GnssPose extends GNSSTelemetry, CameraOrientation {}
 
 export interface GeoreferencingCheckpoint {
   checkpointId: string;
@@ -72,6 +77,23 @@ export interface GeoreferencingBenchmarkResult {
   details: CheckpointErrorDetail[];
   caveat: string;
 }
+
+export interface GeoreferencingSuccess {
+  valid: true;
+  latitude: number;
+  longitude: number;
+  offsetEastMeters: number;
+  offsetNorthMeters: number;
+  slantRangeMeters: number;
+  estimatedUncertaintyMeters: number;
+}
+
+export interface GeoreferencingFailure {
+  valid: false;
+  reason: string;
+}
+
+export type GeoreferencingResult = GeoreferencingSuccess | GeoreferencingFailure;
 
 export interface SensorMetadata {
   modality: SensorModality;
@@ -174,7 +196,7 @@ export interface SpatialAssessment {
 }
 
 export interface PriorityFactorBreakdown {
-  damage_severity: number; // 0..100 contribution weight-scaled or 0..1
+  damage_severity: number; // 0..100
   urgency_of_needs: number;
   population_vulnerability: number;
   critical_infrastructure_impact: number;
@@ -230,6 +252,8 @@ export interface ResourceDeploymentPlan {
   advisory_disclaimer: string;
 }
 
+export type DeploymentPlan = ResourceDeploymentPlan;
+
 export interface CombinedDetectionRecord {
   detection_id: string;
   object_class: ObjectClass;
@@ -254,12 +278,15 @@ export interface CombinedDetectionRecord {
   zone_id: string;
 }
 
+export type Detection = CombinedDetectionRecord;
+
 export interface AgentTraceEntry {
   agent_id: 'agent-1' | 'agent-2' | 'agent-3' | 'agent-4' | 'agent-5';
   agent_name: string;
   status: AgentStatus;
   progress_percent: number;
   duration_ms: number;
+  input_references: string[];
   input_summary: string;
   output_summary: string;
   evidence_references: string[];
@@ -268,14 +295,53 @@ export interface AgentTraceEntry {
   error_message: string | null;
 }
 
+export interface AgentInput<TPayload = unknown> {
+  executionId?: string;
+  provenance: DataProvenance;
+  signal?: AbortSignal;
+  payload?: TPayload;
+}
+
+export interface AgentOutput<TPayload = unknown> {
+  data: TPayload;
+  trace: AgentTraceEntry;
+}
+
+export type AgentExecutionResult<TOutput = StructuredPipelineOutput> =
+  | {
+      status: 'completed';
+      execution_id: string;
+      data: TOutput;
+      trace: AgentTraceEntry[];
+    }
+  | {
+      status: 'failed';
+      execution_id: string;
+      failed_agent_id: AgentTraceEntry['agent_id'];
+      error: string;
+      trace: AgentTraceEntry[];
+    }
+  | {
+      status: 'cancelled';
+      execution_id: string;
+      cancelled_agent_id: AgentTraceEntry['agent_id'];
+      reason: string;
+      trace: AgentTraceEntry[];
+    };
+
 export interface GeoJsonFeature {
   type: 'Feature';
   geometry: {
     type: 'Point';
     coordinates: [number, number]; // [longitude, latitude] per RFC 7946
   } | null;
-  properties: Omit<CombinedDetectionRecord, 'visual_evidence' | 'observable_changes' | 'nearest_hospital_distance_m' | 'nearest_shelter_distance_m' | 'zone_id'>;
+  properties: Omit<
+    CombinedDetectionRecord,
+    'visual_evidence' | 'observable_changes' | 'nearest_hospital_distance_m' | 'nearest_shelter_distance_m' | 'zone_id'
+  >;
 }
+
+export type GeoJSONFeature = GeoJsonFeature;
 
 export interface GeoJsonFeatureCollection {
   type: 'FeatureCollection';
@@ -318,6 +384,7 @@ export interface ScenarioDataset {
   uavImageUrl: string;
   imageWidth: number;
   imageHeight: number;
+  preCaptureTimestamp?: string;
   preDisasterNote: string;
   postDisasterNote: string;
   sensorMetadata: SensorMetadata[];
@@ -337,7 +404,7 @@ export interface DigitalTwinParams {
   severityMultiplier: number; // 0.5 .. 1.5
   rescueTeams: number;
   ambulances: number;
-  roadAccessibilityFactor: number; // 0 .. 1 (1 = baseline open roads, 0.2 = severely degraded)
+  roadAccessibilityFactor: number; // 0 .. 1
   populationVulnerabilityMultiplier: number; // 0.5 .. 1.5
   shelterCapacityMultiplier: number; // 0.5 .. 2.0
   reliefInventoryMultiplier: number; // 0.5 .. 2.0

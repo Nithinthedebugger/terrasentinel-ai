@@ -1,3 +1,4 @@
+import { RESOURCE_DEMAND_PROFILE } from '../config/constants';
 import type {
   AgentTraceEntry,
   DataProvenance,
@@ -23,6 +24,10 @@ export interface Agent5Output {
   trace: AgentTraceEntry;
 }
 
+function sanitizeCount(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
 export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Agent5Output> {
   const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -33,20 +38,18 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
     throw new Error('Agent 5 requires prioritized zones from Agent 4.');
   }
 
+  const rawInitial = input.inventoryOverride ?? input.scenario.inventory;
   const initial: ResourceInventory = {
-    ...(input.inventoryOverride ?? input.scenario.inventory),
+    rescueTeams: sanitizeCount(rawInitial.rescueTeams),
+    medicalTeams: sanitizeCount(rawInitial.medicalTeams),
+    ambulances: sanitizeCount(rawInitial.ambulances),
+    rescueBoats: sanitizeCount(rawInitial.rescueBoats),
+    reliefSupplyKits: sanitizeCount(rawInitial.reliefSupplyKits),
+    medicalSupplyKits: sanitizeCount(rawInitial.medicalSupplyKits),
+    emergencyShelterCapacity: sanitizeCount(rawInitial.emergencyShelterCapacity),
   };
 
-  // Enforce non-negative finite inventory
-  const remaining: ResourceInventory = {
-    rescueTeams: Math.max(0, Math.floor(initial.rescueTeams)),
-    medicalTeams: Math.max(0, Math.floor(initial.medicalTeams)),
-    ambulances: Math.max(0, Math.floor(initial.ambulances)),
-    rescueBoats: Math.max(0, Math.floor(initial.rescueBoats)),
-    reliefSupplyKits: Math.max(0, Math.floor(initial.reliefSupplyKits)),
-    medicalSupplyKits: Math.max(0, Math.floor(initial.medicalSupplyKits)),
-    emergencyShelterCapacity: Math.max(0, Math.floor(initial.emergencyShelterCapacity)),
-  };
+  const remaining: ResourceInventory = { ...initial };
 
   const allocatedTotals: ResourceInventory = {
     rescueTeams: 0,
@@ -58,7 +61,11 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
     emergencyShelterCapacity: 0,
   };
 
-  const isFloodScenario = input.scenario.id === 'scenario-a';
+  const isFloodTerrainCompatible =
+    input.scenario.id === 'scenario-a' ||
+    input.scenario.disasterType.toLowerCase().includes('flood') ||
+    input.scenario.disasterType.toLowerCase().includes('cyclone');
+
   const sortedZones = [...input.priorityZones].sort((a, b) => a.priority_rank - b.priority_rank);
   const assignedZones = new Set<string>();
 
@@ -68,48 +75,46 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
 
   for (const zone of sortedZones) {
     if (assignedZones.has(zone.zone_id)) {
-      continue; // prevent duplicate assignment
+      continue;
     }
     assignedZones.add(zone.zone_id);
 
-    const isCritical = zone.classification === 'Critical';
-    const isHigh = zone.classification === 'High';
+    const profile = RESOURCE_DEMAND_PROFILE[zone.classification];
     const isInaccessible = zone.operational_feasibility === 'Inaccessible';
 
-    // Target demand per zone based on priority classification (no fabricated casualties)
-    const desiredRescueTeams = isCritical ? 2 : isHigh ? 1 : 1;
-    const desiredMedicalTeams = isCritical ? 2 : isHigh ? 1 : 0;
-    const desiredAmbulances = isInaccessible ? 0 : isCritical ? 2 : isHigh ? 1 : 1;
-    const desiredBoats = isFloodScenario ? (isCritical ? 2 : 1) : 0;
-    const desiredReliefKits = isCritical ? 120 : isHigh ? 80 : 40;
-    const desiredMedicalKits = isCritical ? 60 : isHigh ? 35 : 15;
-    const desiredShelterCap = isCritical ? 160 : isHigh ? 100 : 50;
+    const desiredRescueTeams = profile.rescueTeams;
+    const desiredMedicalTeams = profile.medicalTeams;
+    const desiredAmbulances = isInaccessible ? 0 : profile.ambulances;
+    const desiredBoats = isFloodTerrainCompatible ? profile.boats : 0;
+    const desiredReliefKits = profile.reliefKits;
+    const desiredMedicalKits = profile.medicalKits;
+    const desiredShelterCap = profile.shelterCap;
 
-    // Road-inaccessible zones cannot receive ground ambulances directly;
-    // rescue teams/boats/supplies are flagged as air/foot/boat-contingent or unmet
     const canGroundDeploy = !isInaccessible;
 
-    const allocRescue = canGroundDeploy || isFloodScenario
-      ? Math.min(desiredRescueTeams, remaining.rescueTeams)
-      : 0;
+    const allocRescue =
+      canGroundDeploy || isFloodTerrainCompatible
+        ? Math.min(desiredRescueTeams, remaining.rescueTeams)
+        : 0;
     const allocMedical = canGroundDeploy
       ? Math.min(desiredMedicalTeams, remaining.medicalTeams)
       : 0;
     const allocAmbulances = canGroundDeploy
       ? Math.min(desiredAmbulances, remaining.ambulances)
       : 0;
-    const allocBoats = isFloodScenario
+    const allocBoats = isFloodTerrainCompatible
       ? Math.min(desiredBoats, remaining.rescueBoats)
       : 0;
-    const allocRelief = canGroundDeploy || isFloodScenario
-      ? Math.min(desiredReliefKits, remaining.reliefSupplyKits)
-      : 0;
-    const allocMedKits = canGroundDeploy || isFloodScenario
-      ? Math.min(desiredMedicalKits, remaining.medicalSupplyKits)
-      : 0;
+    const allocRelief =
+      canGroundDeploy || isFloodTerrainCompatible
+        ? Math.min(desiredReliefKits, remaining.reliefSupplyKits)
+        : 0;
+    const allocMedKits =
+      canGroundDeploy || isFloodTerrainCompatible
+        ? Math.min(desiredMedicalKits, remaining.medicalSupplyKits)
+        : 0;
     const allocShelter = Math.min(desiredShelterCap, remaining.emergencyShelterCapacity);
 
-    // Deduct strictly from remaining inventory
     remaining.rescueTeams -= allocRescue;
     remaining.medicalTeams -= allocMedical;
     remaining.ambulances -= allocAmbulances;
@@ -133,6 +138,11 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
         'No verified feasible ground route; ambulances withheld pending engineering clearance or aerial/boat access.'
       );
     }
+    if (!isFloodTerrainCompatible && initial.rescueBoats > 0) {
+      unmet.push(
+        `Rescue boats withheld: terrain (${input.scenario.disasterType}) is incompatible with marine vessel deployment.`
+      );
+    }
     if (allocRescue < desiredRescueTeams) {
       unmet.push(`Rescue team shortfall (${desiredRescueTeams - allocRescue} team(s) unavailable).`);
     }
@@ -142,7 +152,7 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
     if (canGroundDeploy && allocAmbulances < desiredAmbulances) {
       unmet.push(`Ambulance shortfall (${desiredAmbulances - allocAmbulances} unit(s) unavailable).`);
     }
-    if (isFloodScenario && allocBoats < desiredBoats) {
+    if (isFloodTerrainCompatible && allocBoats < desiredBoats) {
       unmet.push(`Rescue boat shortfall (${desiredBoats - allocBoats} vessel(s) unavailable).`);
     }
     if (allocRelief < desiredReliefKits) {
@@ -187,7 +197,6 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
     });
   }
 
-  // Utilization across core vehicle/team units + kits normalized
   const totalUnitCapacity =
     initial.rescueTeams +
     initial.medicalTeams +
@@ -229,11 +238,12 @@ export async function runAgent5ResponsePlanning(input: Agent5Input): Promise<Age
       status: 'completed',
       progress_percent: 100,
       duration_ms: duration,
+      input_references: sortedZones.map((z) => `agent-4:${z.zone_id}`),
       input_summary: `${sortedZones.length} prioritized zones + inventory (${initial.rescueTeams} rescue, ${initial.medicalTeams} medical, ${initial.ambulances} ambulances, ${initial.rescueBoats} boats).`,
       output_summary: `Generated ${allocations.length} advisory allocations (${utilizationPercent}% primary unit utilization); flagged ${unmetNeedsSummary.length} unmet need(s) and ${inaccessibleZones.length} inaccessible zone(s).`,
       evidence_references: allocations.map((a) => `${a.allocation_id}:${a.zone_id}`),
       decision_rationale:
-        'Enforced strict inventory conservation, zero over-allocation, and road-accessibility constraints with mandatory human approval.',
+        'Enforced strict inventory conservation, zero over-allocation, terrain/vessel compatibility, and road-accessibility constraints with mandatory human approval.',
       data_provenance: 'Deterministic Local Pipeline',
       error_message: null,
     },

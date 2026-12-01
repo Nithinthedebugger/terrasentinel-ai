@@ -26,8 +26,12 @@ import type {
   CheckpointErrorDetail,
   GeoreferencingBenchmarkResult,
   GeoreferencingCheckpoint,
+  GeoreferencingFailure,
+  GeoreferencingResult,
+  GeoreferencingSuccess,
   GnssPose,
 } from '../types/domain';
+import { WGS84_CONSTANTS } from '../config/constants';
 import {
   isFiniteNumber,
   validateCameraIntrinsics,
@@ -38,9 +42,8 @@ import {
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
-// WGS84 ellipsoid constants
-const WGS84_A = 6378137.0; // semi-major axis in metres
-const WGS84_F = 1 / 298.257223563;
+const WGS84_A = WGS84_CONSTANTS.SEMI_MAJOR_AXIS_METERS;
+const WGS84_F = WGS84_CONSTANTS.FLATTENING;
 const WGS84_E2 = WGS84_F * (2 - WGS84_F);
 
 export interface IntrinsicMatrix {
@@ -51,24 +54,21 @@ export interface IntrinsicMatrix {
   matrix: [[number, number, number], [number, number, number], [number, number, number]];
 }
 
-export interface ProjectionSuccess {
-  valid: true;
-  latitude: number;
-  longitude: number;
-  offsetEastMeters: number;
-  offsetNorthMeters: number;
-  slantRangeMeters: number;
-  estimatedUncertaintyMeters: number;
-}
-
-export interface ProjectionFailure {
-  valid: false;
-  reason: string;
-}
-
-export type ProjectionResult = ProjectionSuccess | ProjectionFailure;
+export type ProjectionSuccess = GeoreferencingSuccess;
+export type ProjectionFailure = GeoreferencingFailure;
+export type ProjectionResult = GeoreferencingResult;
 
 const projectionMemo = new Map<string, ProjectionResult>();
+
+function setMemoBounded(key: string, value: ProjectionResult): void {
+  if (projectionMemo.size >= WGS84_CONSTANTS.PROJECTION_MEMO_MAX_ENTRIES) {
+    const oldestKey = projectionMemo.keys().next().value;
+    if (oldestKey !== undefined) {
+      projectionMemo.delete(oldestKey);
+    }
+  }
+  projectionMemo.set(key, value);
+}
 
 export function buildIntrinsicMatrix(intrinsics: CameraIntrinsics): IntrinsicMatrix {
   const check = validateCameraIntrinsics(intrinsics);
@@ -126,21 +126,16 @@ export function rotateCameraRayToEnu(
   const y1 = xc * sinR + yc * cosR;
   const z1 = zc;
 
-  // Base North-horizontal camera orientation in ENU:
-  // x_c -> +E (1, 0, 0), y_c -> -U (0, 0, -1), z_c -> +N (0, 1, 0)
-  // 2. Pitch around lateral axis (+x1) in camera coordinates:
-  // Positive pitch tilts +z_c upward (toward -y_c).
-  // Negative pitch (e.g. -90 deg nadir) tilts +z_c downward (toward +y_c = -U).
+  // 2. Pitch around lateral axis (+x1)
   const p = pitchDeg * DEG_TO_RAD;
   const cosP = Math.cos(p);
   const sinP = Math.sin(p);
-  // In (forward z1, up -y1) plane:
   const up1 = -y1;
   const fwd2 = z1 * cosP - up1 * sinP;
   const up2 = z1 * sinP + up1 * cosP;
   const east2 = x1;
 
-  // 3. Yaw clockwise from North around ENU +Z (Up):
+  // 3. Yaw clockwise from North around ENU +Z (Up)
   const yw = yawDeg * DEG_TO_RAD;
   const cosY = Math.cos(yw);
   const sinY = Math.sin(yw);
@@ -154,7 +149,7 @@ export function rotateCameraRayToEnu(
 
 /**
  * Step 4 & 5: Intersect ENU ray from (0, 0, altitudeAglMeters) with ground plane Z = 0.
- * Rejects upward or near-horizon rays where rayUp >= -0.05 (depression < ~2.86 deg).
+ * Rejects upward or near-horizon rays where rayUp >= MIN_DEPRESSION_SIN_THRESHOLD (-0.05).
  */
 export function intersectRayWithGroundPlane(
   rayEnu: [number, number, number],
@@ -167,14 +162,14 @@ export function intersectRayWithGroundPlane(
   if (!isFiniteNumber(altitudeAglMeters) || altitudeAglMeters <= 0) {
     return { valid: false, reason: 'Altitude AGL must be positive.' };
   }
-  if (ru >= -0.05) {
+  if (ru >= WGS84_CONSTANTS.MIN_DEPRESSION_SIN_THRESHOLD) {
     return {
       valid: false,
       reason: 'Ray points above or too close to horizon (depression angle < 2.86 deg); ground intersection rejected.',
     };
   }
   const t = -altitudeAglMeters / ru;
-  if (!isFiniteNumber(t) || t <= 0 || t > 250_000) {
+  if (!isFiniteNumber(t) || t <= 0 || t > WGS84_CONSTANTS.MAX_SLANT_RANGE_METERS) {
     return { valid: false, reason: 'Ray-ground intersection distance exceeds valid operating envelope.' };
   }
   return {
@@ -205,7 +200,7 @@ export function enuOffsetToWgs84(
   const latRad = originLatDeg * DEG_TO_RAD;
   const sinLat = Math.sin(latRad);
   const cosLat = Math.cos(latRad);
-  if (Math.abs(cosLat) < 1e-6) {
+  if (Math.abs(cosLat) < WGS84_CONSTANTS.POLE_COS_EPSILON) {
     return { valid: false, reason: 'Local tangent plane undefined directly at geographic poles.' };
   }
 
@@ -255,6 +250,14 @@ export function projectPixelToWgs84(
   if (!intrinsicsCheck.valid || !intrinsics) {
     return { valid: false, reason: intrinsicsCheck.error || 'Missing or invalid camera intrinsics.' };
   }
+  if (
+    pixelX < 0 ||
+    pixelX > intrinsics.imageWidth ||
+    pixelY < 0 ||
+    pixelY > intrinsics.imageHeight
+  ) {
+    return { valid: false, reason: 'Pixel coordinates fall outside calibrated sensor image bounds.' };
+  }
   const poseCheck = validateGnssPose(pose);
   if (!poseCheck.valid || !pose) {
     return { valid: false, reason: poseCheck.error || 'Missing or invalid GNSS pose.' };
@@ -272,7 +275,7 @@ export function projectPixelToWgs84(
   const hit = intersectRayWithGroundPlane(rayEnu, pose.altitudeAglMeters);
   if (!hit.valid) {
     const failure: ProjectionFailure = { valid: false, reason: hit.reason };
-    projectionMemo.set(cacheKey, failure);
+    setMemoBounded(cacheKey, failure);
     return failure;
   }
 
@@ -284,17 +287,17 @@ export function projectPixelToWgs84(
   );
   if (!wgs84.valid) {
     const failure: ProjectionFailure = { valid: false, reason: wgs84.reason };
-    projectionMemo.set(cacheKey, failure);
+    setMemoBounded(cacheKey, failure);
     return failure;
   }
 
-  // First-order positional uncertainty estimate combining GNSS CEP (~1.8m) + angular pointing uncertainty (0.25 deg)
-  const angularErrM = hit.slantRangeMeters * (0.25 * DEG_TO_RAD);
+  const angularErrM =
+    hit.slantRangeMeters * (WGS84_CONSTANTS.ANGULAR_POINTING_UNCERTAINTY_DEG * DEG_TO_RAD);
   const gsdMeters =
     (hit.slantRangeMeters * intrinsics.sensorWidthMm) /
     (intrinsics.focalLengthMm * intrinsics.imageWidth);
   const estimatedUncertaintyMeters = Number(
-    Math.hypot(1.8, angularErrM, gsdMeters * 2).toFixed(2)
+    Math.hypot(WGS84_CONSTANTS.GNSS_BASE_CEP_METERS, angularErrM, gsdMeters * 2).toFixed(2)
   );
 
   const result: ProjectionSuccess = {
@@ -306,7 +309,7 @@ export function projectPixelToWgs84(
     slantRangeMeters: Number(hit.slantRangeMeters.toFixed(2)),
     estimatedUncertaintyMeters,
   };
-  projectionMemo.set(cacheKey, result);
+  setMemoBounded(cacheKey, result);
   return result;
 }
 
@@ -316,7 +319,7 @@ export function haversineDistanceMeters(
   lat2: number,
   lon2: number
 ): number {
-  const R = 6371000; // mean Earth radius (m)
+  const R = WGS84_CONSTANTS.MEAN_EARTH_RADIUS_METERS;
   const phi1 = lat1 * DEG_TO_RAD;
   const phi2 = lat2 * DEG_TO_RAD;
   const dPhi = (lat2 - lat1) * DEG_TO_RAD;

@@ -43,7 +43,7 @@ export const DigitalTwinPage: React.FC<DigitalTwinPageProps> = ({
           <button
             type="button"
             onClick={onResetParams}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-[#F8FAFC]"
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[34px] rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-500 text-xs font-medium text-[#F8FAFC]"
           >
             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Reset Baseline</span>

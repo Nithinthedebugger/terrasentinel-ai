@@ -41,7 +41,7 @@ export const RiskPrioritisationPage: React.FC<RiskPrioritisationPageProps> = ({
         <button
           type="button"
           onClick={() => onChangeWeights(DEFAULT_PRIORITY_WEIGHTS)}
-          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-[#F8FAFC]"
+          className="px-3 py-1.5 min-h-[34px] rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-500 text-xs font-medium text-[#F8FAFC]"
         >
           Reset Default Weights
         </button>

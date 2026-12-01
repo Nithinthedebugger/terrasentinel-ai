@@ -392,23 +392,50 @@ export function validateUploadMetadata(file: {
   };
 }
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function decodeBase64Prefix(base64: string, maxBytes = 16): Uint8Array {
+  const clean = base64.replace(/\s+/g, '');
+  const prefixChars = Math.min(clean.length, Math.ceil((maxBytes * 4) / 3) + 4);
+  const chunk = clean.slice(0, prefixChars);
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(chunk, 'base64');
+    return new Uint8Array(buf.subarray(0, maxBytes));
+  }
+  const binary = globalThis.atob(chunk);
+  const len = Math.min(binary.length, maxBytes);
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export function sanitizePlainText(input: unknown, maxLength = 400): string {
   if (typeof input !== 'string') {
     return '';
   }
-  return input
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
-    .replace(/[<>]/g, '')
-    .trim()
-    .slice(0, maxLength);
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      out += ' ';
+    } else if (input[i] !== '<' && input[i] !== '>') {
+      out += input[i];
+    }
+  }
+  return out.trim().slice(0, maxLength);
 }
 
 /**
- * Prevents spreadsheet formula injection (CSV injection) and applies RFC 4180 escaping.
+ * Prevents spreadsheet formula injection (CSV injection) including leading-whitespace bypasses
+ * and applies RFC 4180 escaping.
  */
 export function escapeCsvCell(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
-  const needsFormulaNeutralization = /^[=+\-@\t\r]/.test(raw);
+  const needsFormulaNeutralization = /^(?:\s*[=+\-@]|[\t\r])/.test(raw);
   const safe = needsFormulaNeutralization ? `'${raw}` : raw;
   const escaped = safe.replace(/"/g, '""');
   if (/[",\n\r]/.test(escaped) || needsFormulaNeutralization) {

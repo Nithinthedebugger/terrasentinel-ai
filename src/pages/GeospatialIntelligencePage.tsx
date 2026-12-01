@@ -99,7 +99,7 @@ export const GeospatialIntelligencePage: React.FC<GeospatialIntelligencePageProp
               id="route-target-zone"
               value={selectedZone?.zone_id ?? ''}
               onChange={(e) => setTargetZoneId(e.target.value)}
-              className="bg-[#070B14] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-[#F8FAFC]"
+              className="bg-[#070B14] border border-slate-500 rounded-lg px-3 py-1.5 min-h-[34px] text-xs text-[#F8FAFC]"
             >
               {zones.map((z) => (
                 <option key={z.zone_id} value={z.zone_id}>
